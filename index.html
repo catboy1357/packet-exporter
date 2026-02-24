@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Packet → animj</title>
+    <style>
+      body {
+        font-family: monospace;
+        background: #11151d;
+        color: #ddd;
+        padding: 1rem;
+      }
+      textarea {
+        width: 100%;
+        height: 220px;
+        background: #2b2f35;
+        color: #fff;
+        padding: 0.5rem;
+      }
+      button {
+        margin-top: 1rem;
+        padding: 0.5rem 1rem;
+        font-size: 1rem;
+        background-color: #222;
+        color: #fff;
+        border: 1px solid #2b2f35;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+
+      button:hover {
+        background-color: #2b2f35;
+        color: #fff;
+        border-color: #2b2f35;
+        transform: scale(1.02);
+        box-shadow: 0 0 2px #2b2f35;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>Packet → .animj</h2>
+
+    <textarea id="packets" placeholder="Paste packet data here..."></textarea>
+
+    <div style="margin-top: 0.5rem; display: flex; gap: 0.5rem">
+      <button onclick="pasteFromClipboard()">Paste from Clipboard</button>
+      <button onclick="processPackets()">Generate .animj</button>
+    </div>
+
+    <div id="status" style="margin-top: 1rem; color: #fff">Idle.</div>
+
+    <script>
+      /* ===================== GLOBAL STATE ===================== */
+
+      // Map to store last quaternion per "node|property" for continuity fixes
+      const lastRotations = new Map();
+
+      // Cache for each file's animation data
+      const fileCache = {};
+
+      // Counter for how many frames we've processed
+      let frameCounter = 0;
+
+      /* ===================== QUAT FIX ===================== */
+
+      /**
+       * Dot product of two quaternions, used to determine if
+       * a quaternion needs flipping to maintain smooth rotation,
+       * by keeping the direction in the same hemisphere.
+       */
+      function dotQuat(a, b) {
+        return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+      }
+
+      /**
+       * Ensures quaternion tracks are continuous by flipping quaternions
+       * when necessary to prevent sudden jumps in rotation.
+       * Would showup when the quaternion is leaped by the animation.
+       */
+      function quaternionContinuityFix(anim) {
+        for (const track of anim.tracks ?? []) {
+          if (track.valueType !== "floatQ") continue;
+
+          const { node, property, keyframes } = track.data;
+          const key = `${node}|${property}`;
+
+          for (const kf of keyframes ?? []) {
+            const q = kf.value;
+            if (!q) continue;
+
+            const prev = lastRotations.get(key);
+            // Flip quaternion if dot product is negative (opposite hemisphere)
+            if (prev && dotQuat(prev, q) < 0) {
+              kf.value = {
+                x: -q.x,
+                y: -q.y,
+                z: -q.z,
+                w: -q.w,
+              };
+            }
+            // Save current quaternion for next frame comparison
+            lastRotations.set(key, kf.value);
+          }
+        }
+      }
+
+      /* ===================== CORE PIPELINE ===================== */
+
+      // Formats a single keyframe into the structured animation JSON format.
+      function frameFormat(
+        fileName,
+        valueType,
+        track,
+        propertyPath,
+        time,
+        value,
+      ) {
+        return {
+          name: fileName,
+          tracks: [
+            {
+              trackType: "Curve",
+              valueType,
+              data: {
+                node: track,
+                property: propertyPath,
+                keyframes: [
+                  {
+                    time: Number(time),
+                    value,
+                    interpolation: "Linear",
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      //Merges new tracks into an existing file's tracks, avoiding duplicates.
+      function zipTracks(fileData, newData) {
+        const oldTracks = fileData.tracks ?? [];
+        const index = {};
+
+        // Index existing tracks by node|property
+        for (const t of oldTracks) {
+          const d = t.data;
+          index[`${d.node}|${d.property}`] = t;
+        }
+
+        // Merge new tracks into existing ones, or add if they don't exist
+        for (const t of newData.tracks ?? []) {
+          const d = t.data;
+          const key = `${d.node}|${d.property}`;
+          const existing = index[key];
+
+          if (existing) {
+            // Append new keyframes to existing track
+            existing.data.keyframes.push(...d.keyframes);
+          } else {
+            // Add new track if not present
+            oldTracks.push(t);
+            index[key] = t;
+          }
+        }
+
+        fileData.tracks = oldTracks;
+        return fileData;
+      }
+
+      /* ===================== PACKET PARSING ===================== */
+
+      /**
+       * Cleans a raw value string from the packet, converting bracketed lists
+       * into arrays of trimmed strings, or returning the raw value if not a list.
+       * "[x;y;z]" → [x, y, z]
+       */
+      function cleanValue(v) {
+        if (v.startsWith("[") && v.endsWith("]")) {
+          return v
+            .slice(1, -1)
+            .split(";")
+            .map((s) => s.trim());
+        }
+        return v;
+      }
+
+      //  Parses a raw packet string into structured packet data.
+      function parsePacket(data) {
+        const parts = data.split("||");
+        if (parts.length < 6) return null;
+
+        const [file_name, version, timestamp, track, preset, rawData, scale] =
+          parts;
+
+        const pkt = { file_name, version, timestamp, track, preset };
+
+        if (preset === "IField") {
+          const [type, value] = rawData.split("::", 2);
+          const pts = cleanValue(value);
+
+          /**
+           * For IField, we store both the raw value and the parsed points.
+           * The raw value is kept for potential future use, while the parsed
+           * points are stored in a structured format for keyframe generation.
+           * the pkt.data will contain:
+           * {
+           *   type: "float" | "float2" | "float3" | "float4" | ...,
+           *   value: the raw value string (e.g. "[1;2;3]"),
+           *   points: the parsed value in structured form (e.g. {x: 1, y: 2, z: 3})
+           * }
+           * The stringify operation dose the following:
+           * - If it's a single value (float), it will just be that value (e.g. "1").
+           * - If it's a vector (float2, float3, float4), it will be an object with
+           *   x, y, z, w properties as applicable (e.g. {"x": 1, "y": 2, "z": 3}).
+           */
+          pkt.data = {
+            type,
+            value: JSON.stringify(
+              pts.length === 1
+                ? pts[0]
+                : pts.length === 2
+                  ? { x: +pts[0], y: +pts[1] }
+                  : pts.length === 3
+                    ? { x: +pts[0], y: +pts[1], z: +pts[2] }
+                    : { x: +pts[0], y: +pts[1], z: +pts[2], w: +pts[3] },
+            ),
+            points: JSON.stringify(
+              pts.length === 1
+                ? pts[0]
+                : pts.length === 2
+                  ? { x: +pts[0], y: +pts[1] }
+                  : pts.length === 3
+                    ? { x: +pts[0], y: +pts[1], z: +pts[2] }
+                    : { x: +pts[0], y: +pts[1], z: +pts[2], w: +pts[3] },
+            ),
+          };
+        }
+
+        // For IK and HeadAndHands, we expect multiple points in the rawData, each separated by "::".
+        if (preset === "IK" || preset === "HeadAndHands") {
+          const names = ["HandRight", "Head", "HandLeft"];
+          if (preset === "IK") names.push("FootLeft", "Hips", "FootRight");
+
+          const parts = rawData.split("::");
+          const points = {};
+
+          for (let i = 0; i < parts.length; i += 2) {
+            const pos = cleanValue(parts[i]);
+            const rot = cleanValue(parts[i + 1]);
+            points[names[i / 2]] = {
+              position: JSON.stringify({ x: +pos[0], y: +pos[1], z: +pos[2] }),
+              rotation: JSON.stringify({
+                x: +rot[0],
+                y: +rot[1],
+                z: +rot[2],
+                w: +rot[3],
+              }),
+            };
+          }
+
+          pkt.data = { type: preset, points };
+        }
+
+        // For Slot, we expect exactly three parts in the rawData: position, rotation, and scale, each separated by "::".
+        if (preset === "Slot") {
+          const p = rawData.split("::").map(cleanValue);
+          pkt.data = {
+            type: preset,
+            points: {
+              position: JSON.stringify({
+                x: +p[0][0],
+                y: +p[0][1],
+                z: +p[0][2],
+              }),
+              rotation: JSON.stringify({
+                x: +p[1][0],
+                y: +p[1][1],
+                z: +p[1][2],
+                w: +p[1][3],
+              }),
+              scale: JSON.stringify({
+                x: +p[2][0],
+                y: +p[2][1],
+                z: +p[2][2],
+              }),
+            },
+          };
+        }
+
+        return pkt;
+      }
+
+      /**
+       * Generates keyframes from a parsed packet, yielding them one by one.
+       * Handles different presets (IField, IK, HeadAndHands, Slot) and formats
+       * the keyframes according to the expected structure for each type.
+       */
+      function* createKeyframes(pkt) {
+        const { preset, file_name, track, timestamp } = pkt;
+
+        if (preset === "IField") {
+          yield frameFormat(
+            file_name,
+            pkt.data.type,
+            track,
+            "IField." + pkt.data.type,
+            timestamp,
+            JSON.parse(pkt.data.points),
+          );
+        }
+
+        if (preset === "IK" || preset === "HeadAndHands") {
+          for (const [bone, t] of Object.entries(pkt.data.points)) {
+            yield frameFormat(
+              file_name,
+              "float3",
+              track,
+              `IK.${bone}.Position`,
+              timestamp,
+              JSON.parse(t.position),
+            );
+            yield frameFormat(
+              file_name,
+              "floatQ",
+              track,
+              `IK.${bone}.Rotation`,
+              timestamp,
+              JSON.parse(t.rotation),
+            );
+          }
+        }
+
+        if (preset === "Slot") {
+          const p = pkt.data.points;
+          yield frameFormat(
+            file_name,
+            "float3",
+            track,
+            "Slot.Position",
+            timestamp,
+            JSON.parse(p.position),
+          );
+          yield frameFormat(
+            file_name,
+            "floatQ",
+            track,
+            "Slot.Rotation",
+            timestamp,
+            JSON.parse(p.rotation),
+          );
+          yield frameFormat(
+            file_name,
+            "float3",
+            track,
+            "Slot.Scale",
+            timestamp,
+            JSON.parse(p.scale),
+          );
+        }
+      }
+
+      /**
+       * Splits the raw packet data into individual packets, parses them, and
+       * generates keyframes for each packet, passing them to the provided handler.
+       * The raw data is expected to be delimited by a specific string (default "--").
+       */
+      function splitPackets(raw, handler, delim = "--") {
+        raw
+          .split(delim)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .forEach((pkt) => {
+            const parsed = parsePacket(pkt);
+            if (!parsed) return;
+
+            for (const frame of createKeyframes(parsed)) {
+              handler(frame);
+            }
+          });
+      }
+
+      /* ===================== METADATA + EXPORT ===================== */
+
+      function generateMetadata(anim) {
+        const tracks = anim.tracks ?? [];
+
+        // Remove existing metadata tracks
+        anim.tracks = tracks.filter((t) => t.data?.node !== "Metadata");
+
+        let maxTime = 0;
+        let lastFrame = null;
+        let sampleRate = 0;
+        const trackNames = [];
+
+        for (const t of anim.tracks) {
+          const d = t.data;
+          const vt = t.valueType;
+
+          if (!d || !d.property) continue;
+
+          // Store a simple string identifier for each track
+          trackNames.push(`${d.node}:${d.property}:${vt}`);
+
+          for (const kf of d.keyframes ?? []) {
+            const time = Number(kf.time) || 0;
+            if (time > maxTime) maxTime = time;
+
+            // Compute sample rate from consecutive keyframes
+            if (lastFrame !== null && time !== lastFrame) {
+              sampleRate = time - lastFrame;
+            }
+            lastFrame = time;
+          }
+        }
+
+        // Helper to push metadata tracks with consistent structure
+        function addMetadata(name, valueType, keyframes) {
+          anim.tracks.push({
+            trackType: "Discrete", // ! This must not be a RAW track or it will crash the host
+            valueType,
+            data: {
+              node: "Metadata",
+              property: name,
+              keyframes,
+            },
+          });
+        }
+
+		// Auto formatter will not let me aline these metadata tracks :(
+        addMetadata("TotalTime", "float", [{ time: 0, value: maxTime }]);
+        addMetadata("FrameRate", "float", [{ time: 0, value: sampleRate }]);
+        addMetadata(
+          "TrackList",
+          "string",
+          trackNames.map((v, i) => ({ time: i, value: v })),
+        );
+        addMetadata("TrackCount", "int", [
+          { time: 0, value: trackNames.length },
+        ]);
+        addMetadata("Version", "string", [{ time: 0, value: "V2.0.0" }]);
+      }
+
+      /* ===================== UI HELPERS ===================== */
+
+      // Updates the status text below the textarea.
+      function setStatus(msg) {
+        document.getElementById("status").textContent = msg;
+      }
+
+      // Pastes the clipboard text into the textarea
+      async function pasteFromClipboard() {
+        try {
+          const text = await navigator.clipboard.readText();
+          document.getElementById("packets").value = text;
+          setStatus("Pasted packet data from clipboard.");
+        } catch (err) {
+          setStatus("Clipboard access failed (browser permission?).");
+        }
+      }
+
+      /* ===================== UI ===================== */
+
+      function saveFrame(frame) {
+        // Ensure quaternion rotations are continuous to prevent flipping artifacts
+        quaternionContinuityFix(frame);
+        const name = frame.name;
+
+        if (!fileCache[name]) {
+          // First frame for this animation, store it in cache
+          fileCache[name] = frame;
+        } else {
+          // Merge this frame into existing cached animation
+          zipTracks(fileCache[name], frame);
+        }
+        frameCounter++;
+      }
+
+      function processPackets() {
+        // Reset state before processing a new batch of packets
+        Object.keys(fileCache).forEach((k) => delete fileCache[k]);
+        lastRotations.clear();
+        frameCounter = 0;
+
+        const raw = document.getElementById("packets").value;
+        setStatus("Processing packets...");
+
+        // Parse and process each packet, saving frames via saveFrame handler
+        splitPackets(raw, saveFrame);
+
+        // Finalize each animation in the cache by generating metadata and trigger download
+        for (const name in fileCache) {
+          const anim = fileCache[name];
+          generateMetadata(anim);
+
+          // Generate metadata tracks (duration, frame rate, track list, etc.)
+          const blob = new Blob([JSON.stringify(anim, null, 2)], {
+            type: "application/json",
+          });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = `${name}.animj`;
+          a.click();
+        }
+
+        setStatus(`Exported ${frameCounter} frames.`);
+      }
+    </script>
+  </body>
+</html>
